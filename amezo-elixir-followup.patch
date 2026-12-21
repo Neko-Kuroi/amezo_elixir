@@ -1,0 +1,185 @@
+# amezo-elixir 追従パッチ (Nim版と同じ水準、API/RSSなし)
+# 前提: 手元の amezo-elixir ツリー (amezo-elixir.zip と同じ状態) のルートで当てる
+# 使い方: git apply amezo-elixir-followup.patch  (git管理でなくても当たります)
+# 内容: style.css pager行 / 壊れた鍵ファイルを置き換えない (読めない鍵はキャッシュしない) /
+#       jump単引用符&#039;と不正ポート / テスト追加
+
+--- a/style.css
++++ b/style.css
+@@ -18,3 +18,4 @@
+ .abone dd, .abone dt font { display: none; }
+ .abone dt::after { content: " あぼーん"; color: gray; }
+ .hidebtns a { font-size: x-small; margin-left: 0.4em; white-space: nowrap; }
++.pager a, .pager b { margin: 0 0.25em; }
+--- a/lib/amezo/secrets.ex
++++ b/lib/amezo/secrets.ex
+@@ -31,7 +31,8 @@
+       :error ->
+         path = Config.app_path(apply(Config, Map.fetch!(@files, which), []))
+         k = load_secret(path)
+-        {:reply, k, Map.put(state, which, k)}
++        state = if is_nil(k), do: state, else: Map.put(state, which, k)
++        {:reply, k, state}
+     end
+   end
+ 
+@@ -79,18 +80,10 @@
+         read_secret_key(path)
+ 
+       true ->
+-        k = wait_read(path, 20)
+-
+-        cond do
+-          not is_nil(k) ->
+-            k
+-
+-          true ->
+-            # 壊れた鍵ファイルは置き換える
+-            Util.write_file_string(path, data)
+-            Util.chmod_file(path, 0o600)
+-            read_secret_key(path)
+-        end
++        # 壊れた鍵ファイルは置き換えない (Python 版 load_secret と同じ)。
++        # 勝手に鍵を変えると、投稿済みの中継リンクやトリップが全部変わってしまう。
++        # 読めなければ nil を返して止め、壊れたファイルは手で直せるよう残す。
++        wait_read(path, 20)
+     end
+   end
+ 
+--- a/lib/amezo/jump.ex
++++ b/lib/amezo/jump.ex
+@@ -4,6 +4,11 @@
+ 
+   @jump_style ":root{color-scheme:light dark}body{font-family:sans-serif;max-width:40em;margin:1.5em auto;padding:0 1em;line-height:1.6}.url{word-break:break-all;border:1px solid #888;padding:.6em .8em;margin:.8em 0;font-family:monospace}.host{font-size:1.4em;font-weight:bold;word-break:break-all}.btns{margin:1.2em 0}.go,.back{display:inline-block;padding:.5em 1.6em;margin-right:.8em;border:1px solid #888;border-radius:6px;font-size:1em;text-decoration:none;cursor:pointer;background:transparent;color:inherit}.go{font-weight:bold}.note{font-size:.9em;opacity:.85}.warn{border:1px solid #c60;padding:.4em .7em;margin:.6em 0}.ad{margin:1.5em 0}.ad small{display:block;opacity:.7}.ad iframe{width:100%;height:260px;border:1px solid #888}"
+ 
++  # Python 版 jump.py の E() と同じ表記 (単引用符は &#039;)
++  def jump_escape(s) do
++    s |> Util.html_escape() |> String.replace("&#39;", "&#039;")
++  end
++
+   def jump_page(title, body, nonce, with_back) do
+     back =
+       if with_back do
+@@ -29,8 +34,8 @@
+         "<!DOCTYPE html><html lang=\"ja\"><head><meta charset=\"UTF-8\">" <>
+           "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">" <>
+           "<meta name=\"robots\" content=\"noindex, nofollow\"><meta name=\"referrer\" content=\"no-referrer\">" <>
+-          "<title>" <> Util.html_escape(title) <> "</title><style>" <> @jump_style <> "</style></head><body><h2>" <>
+-          Util.html_escape(title) <> "</h2>" <> body <> back <> "</body></html>"
++          "<title>" <> jump_escape(title) <> "</title><style>" <> @jump_style <> "</style></head><body><h2>" <>
++          jump_escape(title) <> "</h2>" <> body <> back <> "</body></html>"
+     })
+   end
+ 
+@@ -51,22 +56,45 @@
+             matches -> binary_part(auth, (matches |> List.last() |> elem(0)) + 1, byte_size(auth) - (matches |> List.last() |> elem(0)) - 1)
+           end
+ 
++        # 不正なポート (数字でない・65535超) や壊れた IPv6 表記は、ホスト不明として "" を返す
++        # (Python 版 jump.py parse_host と同じ)。
+         cond do
+           String.starts_with?(auth, "[") ->
+             case :binary.match(auth, "]") do
+-              {e, 1} -> binary_part(auth, 0, e + 1)
+-              :nomatch -> auth
++              {e, 1} ->
++                rest = binary_part(auth, e + 1, byte_size(auth) - e - 1)
++
++                if rest == "" or
++                     (String.starts_with?(rest, ":") and valid_port?(binary_part(rest, 1, byte_size(rest) - 1))) do
++                  binary_part(auth, 0, e + 1)
++                else
++                  ""
++                end
++
++              :nomatch ->
++                ""
+             end
+ 
+           true ->
+             case :binary.match(auth, ":") do
+-              {c, 1} -> binary_part(auth, 0, c)
+-              :nomatch -> auth
++              {c, 1} ->
++                if valid_port?(binary_part(auth, c + 1, byte_size(auth) - c - 1)) do
++                  binary_part(auth, 0, c)
++                else
++                  ""
++                end
++
++              :nomatch ->
++                auth
+             end
+         end
+     end
+   end
+ 
++  defp valid_port?(p) do
++    p != "" and byte_size(p) <= 5 and p =~ ~r/\A[0-9]+\z/ and String.to_integer(p) <= 65535
++  end
++
+   defp first_of(s, chars) do
+     Enum.reduce(chars, byte_size(s), fn c, acc ->
+       case :binary.match(s, <<c>>) do
+@@ -102,7 +130,7 @@
+         if not is_nil(url) and Core.url_is_valid(url) do
+           body <>
+             "<p class=\"note\">URL (リンクにはしていません。確かめてから、自分で開いてください):</p><div class=\"url\">" <>
+-            Util.html_escape(url) <> "</div>"
++            jump_escape(url) <> "</div>"
+         else
+           body
+         end
+@@ -116,8 +144,8 @@
+ 
+     body =
+       "<p>この掲示板に投稿された、外部サイトへのリンクです。移動先を確かめてから、「進む」を押してください。</p>" <>
+-        "<p class=\"note\">移動先のサイト</p><div class=\"host\">" <> Util.html_escape(host) <> "</div>" <>
+-        "<p class=\"note\">URL 全体</p><div class=\"url\">" <> Util.html_escape(url) <> "</div>"
++        "<p class=\"note\">移動先のサイト</p><div class=\"host\">" <> jump_escape(host) <> "</div>" <>
++        "<p class=\"note\">URL 全体</p><div class=\"url\">" <> jump_escape(url) <> "</div>"
+ 
+     body =
+       if String.contains?(String.downcase(host), "xn--") do
+@@ -129,7 +157,7 @@
+ 
+     body =
+       body <>
+-        "<div class=\"btns\"><a class=\"go\" href=\"" <> Util.html_escape(url) <>
++        "<div class=\"btns\"><a class=\"go\" href=\"" <> jump_escape(url) <>
+         "\" rel=\"noopener noreferrer nofollow\" referrerpolicy=\"no-referrer\">進む</a>" <>
+         "<button type=\"button\" class=\"back\" id=\"back\">戻る</button></div>" <>
+         "<p class=\"note\">このページは自動では転送しません。リンク先の内容について、掲示板は責任を負いません。</p>"
+--- a/test/followup_test.exs
++++ b/test/followup_test.exs
+@@ -0,0 +1,30 @@
++defmodule Amezo.FollowupTest do
++  use ExUnit.Case, async: false
++  alias Amezo.{Jump, Secrets}
++
++  test "壊れた鍵ファイルは置き換えず nil を返し、ファイルは残る" do
++    dir = Path.join(System.tmp_dir!(), "amezo_followup_#{:os.getpid()}")
++    File.mkdir_p!(dir)
++    path = Path.join(dir, "broken_secret.txt")
++    File.write!(path, "not-a-key\n")
++    assert Secrets.load_secret(path) == nil
++    assert File.read!(path) == "not-a-key\n"
++
++    new_path = Path.join(dir, "new_secret.txt")
++    key = Secrets.load_secret(new_path)
++    assert byte_size(key) == 32
++    assert Secrets.load_secret(new_path) == key
++    File.rm_rf!(dir)
++  end
++
++  test "jump の単引用符表記と不正ポート" do
++    assert Jump.jump_escape(~s(a'b"c)) == "a&#039;b&quot;c"
++    assert Jump.parse_host("https://example.com/path") == "example.com"
++    assert Jump.parse_host("https://example.com:8080/") == "example.com"
++    assert Jump.parse_host("https://example.com:abc/") == ""
++    assert Jump.parse_host("https://example.com:99999/") == ""
++    assert Jump.parse_host("https://[::1]:8080/") == "[::1]"
++    assert Jump.parse_host("https://[::1]:abc/") == ""
++    assert Jump.parse_host("https://[::1/path") == ""
++  end
++end
